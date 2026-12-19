@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+build/
+dist/
+.env
+data/
+output/
+# dados de terceiros e caches nunca entram no repositório público
+*.duckdb
+*.parquet
+*.pkl
+*.zip

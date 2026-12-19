@@ -1,0 +1,218 @@
+"""Testes do núcleo point-in-time: universo, preços, fundamentos as-filed e anti-lookahead."""
+from __future__ import annotations
+
+import json
+import zipfile
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from pit_equities import PitStore
+from pit_equities.cli import main
+from pit_equities.providers import sec_fsds, sec_submissions
+from pit_equities.providers.prices import read_prices_file
+from pit_equities.providers.universe import (
+    coiltrade_intervals,
+    fja_snapshots_intervals,
+    index_constitution_intervals,
+)
+
+
+def test_coiltrade_intervals_and_as_of(tmp_path):
+    data = {
+        "current": ["C"],
+        "changes": [
+            {"date": "2022-01-03", "added": "C", "removed": "B"},
+            {"date": "2021-01-04", "added": "B", "removed": "A"},
+        ],
+    }
+    intervals = coiltrade_intervals(data, start_date="2020-01-02", snapshot_date="2022-01-03")
+    # A fechou em 2021-01-04; B ficou de 2021-01-04 a 2022-01-03; C aberto desde 2022-01-03
+    a = intervals[intervals.symbol == "A"].iloc[0]
+    assert str(a.valid_from) == "2020-01-02"
+    assert str(a.valid_to) == "2021-01-04"
+    store = PitStore(tmp_path / "pit.duckdb")
+    store.import_universe(intervals, index_name="SP500", source="coiltrade")
+    assert store.universe_as_of("SP500", "2021-01-03")["symbol"].tolist() == ["A"]
+    assert store.universe_as_of("SP500", "2021-01-04")["symbol"].tolist() == ["B"]
+    assert store.universe_as_of("SP500", "2022-01-03")["symbol"].tolist() == ["C"]
+    assert store.universe_as_of("SP500", "1999-12-31").empty
+
+
+def test_fja_snapshots_intervals(tmp_path):
+    csv = tmp_path / "fja.csv"
+    csv.write_text(
+        "date,tickers\n"
+        "2020-01-02,\"A,B-202101\"\n"
+        "2021-01-04,\"B,C\"\n",
+        encoding="utf-8",
+    )
+    df = fja_snapshots_intervals(csv)
+    # sufixo -202101 é removido (símbolo B no primeiro snapshot)
+    assert set(df["symbol"]) == {"A", "B", "C"}
+    a = df[df.symbol == "A"].iloc[0]
+    assert str(a["valid_from"]) == "2020-01-02"
+    assert str(a["valid_to"]) == "2021-01-04"
+    c = df[df.symbol == "C"].iloc[0]
+    assert str(c["valid_from"]) == "2021-01-04"
+    assert pd.isna(c["valid_to"])
+
+
+def test_index_constitution_intervals():
+    raw = pd.DataFrame({
+        "entity_id": ["e1", "e2"],
+        "symbol": ["AAPL", "OLD"],
+        "opt_in": ["2020-01-02", "2019-01-02"],
+        "opt_out": ["", "2021-01-04"],
+    })
+    out = index_constitution_intervals(raw)
+    assert len(out) == 2
+    assert out.loc[out.symbol == "AAPL", "valid_to"].isna().all()
+    assert str(out.loc[out.symbol == "OLD", "valid_to"].iloc[0]) == "2021-01-04"
+
+
+def test_prices_as_of_never_returns_future_dates_and_handles_adjusted(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    df = pd.DataFrame({
+        "ticker": ["aapl", "AAPL", "AAPL"],
+        "date": ["2024-01-02", "2024-01-03", "2024-01-04"],
+        "close": [100.0, 110.0, 120.0],
+        "adj_close": [50.0, 55.0, 60.0],
+        "volume": [1000, 1100, 1200],
+    })
+    store.import_prices(df, source="test")
+    out = store.prices_as_of(["AAPL"], as_of="2024-01-03")
+    assert out["date"].dt.strftime("%Y-%m-%d").tolist() == ["2024-01-02", "2024-01-03"]
+    assert out["close"].tolist() == [50.0, 55.0]  # ajustado por padrão
+    assert out["raw_close"].tolist() == [100.0, 110.0]
+    raw = store.prices_as_of(["AAPL"], as_of="2024-01-03", adjusted=False)
+    assert raw["close"].tolist() == [100.0, 110.0]
+    wide = store.prices_wide(["AAPL"], as_of="2024-01-02")
+    assert wide.shape == (1, 1)
+
+
+def _make_fsds_zip(tmp_path: Path) -> Path:
+    sub = (
+        "adsh\tcik\tname\tsic\tform\tperiod\tfy\tfp\tfiled\taccepted\tprevrpt\tdetail\tinstance\n"
+        "0000320193-23-000106\t320193\tAPPLE INC\t3571\t10-K\t20230930\t2023\tFY\t20231103\t2023-11-03 06:01:00\t0\t1\taapl-20230930.xml\n"
+        "0000320193-24-000005\t320193\tAPPLE INC\t3571\t10-K/A\t20230930\t2023\tFY\t20240105\t2024-01-05 09:00:00\t0\t1\taapl-20230930-a.xml\n"
+        "0000320193-24-000010\t320193\tAPPLE INC\t3571\t10-Q\t20231230\t2024\tQ1\t20240202\t2024-02-02 17:00:00\t0\t1\taapl-20231230.xml\n"
+    )
+    num = (
+        "adsh\ttag\tversion\tddate\tqtrs\tuom\tsegments\tcoreg\tvalue\tfootnote\n"
+        "0000320193-23-000106\tAssets\tus-gaap/2023\t20230930\t0\tUSD\t\t\t352583000000\t\n"
+        "0000320193-23-000106\tRevenues\tus-gaap/2023\t20230930\t4\tUSD\t\t\t383285000000\t\n"
+        "0000320193-24-000005\tAssets\tus-gaap/2023\t20230930\t0\tUSD\t\t\t352600000000\t\n"
+        "0000320193-24-000010\tAssets\tus-gaap/2024\t20231230\t0\tUSD\t\t\t353500000000\t\n"
+    )
+    z = tmp_path / "2024q1.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("sub.txt", sub)
+        zf.writestr("num.txt", num)
+    return z
+
+
+def test_fsds_import_is_as_filed_and_anti_lookahead(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    zpath = _make_fsds_zip(tmp_path)
+    counts = sec_fsds.import_fsds_zip(store, zpath, "2024q1")
+    assert counts == {"filings": 3, "fundamentals": 4}
+
+    # Antes do 10-K/A (05/01/2024): Assets do período 2023-09-30 = 352,583 bi (original)
+    before = store.fundamentals_as_of("2023-12-31", cik="320193", tags=["Assets"])
+    row = before[before["ddate"].astype(str).str.startswith("2023-09-30")].iloc[0]
+    assert row["value"] == pytest.approx(352583000000.0)
+    assert row["form"] == "10-K"
+
+    # Depois da emenda: o valor conhecido para aquele período é o da 10-K/A
+    after = store.fundamentals_as_of("2024-01-10", cik="320193", tags=["Assets"])
+    row = after[after["ddate"].astype(str).str.startswith("2023-09-30")].iloc[0]
+    assert row["value"] == pytest.approx(352600000000.0)
+    assert row["form"] == "10-K/A"
+
+    # O 10-Q aceito em 02/02/2024 nunca aparece em consulta as_of 31/01/2024
+    before_q = store.fundamentals_as_of("2024-01-31", cik="320193", tags=["Assets"])
+    assert (before_q["ddate"].astype(str) == "2023-12-30").sum() == 0
+    after_q = store.fundamentals_as_of("2024-02-02", cik="320193", tags=["Assets"])
+    assert (after_q["ddate"].astype(str) == "2023-12-30").sum() == 1
+
+    # all_vintages mostra ambas as versões de Assets em 2023-09-30
+    allv = store.fundamentals_as_of("2024-01-10", cik=["320193"], tags=["Assets"], latest=False)
+    assert (allv["ddate"].astype(str) == "2023-09-30").sum() == 2
+
+    # filings as-of
+    f_before = store.filings_as_of("2023-12-31", cik="320193")
+    assert set(f_before["form"]) == {"10-K"}
+    f_after = store.filings_as_of("2024-02-03", cik="320193", forms=["10-Q"])
+    assert list(f_after["form"]) == ["10-Q"]
+    assert f_after.iloc[0]["url"].startswith("https://www.sec.gov/Archives/edgar/data/320193/")
+
+
+def test_submissions_parser_and_import(tmp_path):
+    payload = {
+        "cik": "320193",
+        "name": "Apple Inc.",
+        "tickers": ["AAPL"],
+        "exchanges": ["Nasdaq"],
+        "formerNames": [{"formerName": "Apple Computer, Inc.", "from": "1993-01-01", "to": "2007-01-09"}],
+        "filings": {"recent": {
+            "accessionNumber": ["0000320193-24-000123"],
+            "form": ["8-K"],
+            "filingDate": ["2024-02-01"],
+            "reportDate": ["2024-01-31"],
+            "acceptanceDateTime": ["2024-02-01T16:30:00.000Z"],
+            "primaryDocument": ["aapl-8k.htm"],
+            "items": ["2.02"],
+            "primaryDocDescription": ["RESULTS"],
+        }},
+    }
+    parsed = sec_submissions.parse_submissions(payload)
+    assert len(parsed["filings"]) == 1
+    assert parsed["filings"].iloc[0]["cik"] == "0000320193"
+    assert parsed["filings"].iloc[0]["form"] == "8-K"
+    assert parsed["securities"].iloc[0]["symbol"] == "AAPL"
+    store = PitStore(tmp_path / "pit.duckdb")
+    assert sec_submissions.import_submissions_payload(store, payload)["filings"] == 1
+    assert store.resolve_ticker("aapl", "2024-01-01") == "CIK0000320193"
+    assert len(store.filings_as_of("2024-02-01", cik="320193")) == 1
+
+
+def test_coverage_and_quality_reports(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    store.import_universe(pd.DataFrame({
+        "symbol": ["AAPL"], "valid_from": ["2024-01-01"], "valid_to": [None],
+    }), index_name="SP500", source="t")
+    store.import_prices(pd.DataFrame({
+        "ticker": ["AAPL"], "date": ["2024-01-31"], "close": [100.0],
+    }), source="t")
+    cov = store.coverage_report("SP500", start="2024-01-01", end="2024-01-31", freq="ME")
+    assert len(cov) == 1
+    assert cov.iloc[0]["universe_size"] == 1
+    assert cov.iloc[0]["priced_symbols"] == 1
+    assert cov.iloc[0]["price_coverage"] == 1.0
+    q = store.quality_report()
+    assert q["duplicate_price_rows"] == 0
+    assert q["invalid_price_rows"] == 0
+
+
+def test_read_prices_file_long_and_wide(tmp_path):
+    long_csv = tmp_path / "long.csv"
+    long_csv.write_text("date,ticker,close,adj_close\n2024-01-02,AAPL,100,90\n", encoding="utf-8")
+    df = read_prices_file(long_csv)
+    assert df.iloc[0]["ticker"] == "AAPL"
+    assert df.iloc[0]["source"] == "long"
+    wide_csv = tmp_path / "wide.csv"
+    wide_csv.write_text("date,AAPL,MSFT\n2024-01-02,100,200\n2024-01-03,101,201\n", encoding="utf-8")
+    wdf = read_prices_file(wide_csv, wide=True, source="wide_src")
+    assert set(wdf["ticker"]) == {"AAPL", "MSFT"}
+    assert len(wdf) == 4
+    assert (wdf["source"] == "wide_src").all()
+
+
+def test_cli_quality_runs(tmp_path, capsys):
+    rc = main(["--data-dir", str(tmp_path), "quality"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert "price_rows" in data

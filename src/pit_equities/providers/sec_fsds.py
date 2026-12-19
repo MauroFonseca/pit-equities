@@ -1,0 +1,163 @@
+"""Loader dos SEC Financial Statement Data Sets (as filed, trimestrais).
+
+Fonte oficial: https://www.sec.gov/data-research/sec-markets-data/financial-statement-data-sets
+Cada trimestre é um ZIP com sub.txt (submissões), num.txt (fatos numéricos),
+tag.txt e pre.txt. Este módulo baixa/lê o ZIP e importa no PitStore mantendo
+`adsh`, `filed`, `accepted` e `prevrpt` — a base para consultas point-in-time.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import zipfile
+from pathlib import Path
+from typing import Dict, Iterator, Optional, Tuple
+
+import pandas as pd
+import requests
+
+from ..schema import SCHEMA_SQL  # noqa: F401 (referência documental)
+
+BASE_URL = "https://www.sec.gov/files/dera/data/financial-statement-data-sets"
+DEFAULT_USER_AGENT = "PitEquities/0.1 mauro.sergio.fonseca@gmail.com"
+
+SUB_COLS = [
+    "adsh", "cik", "name", "sic", "form", "period", "fy", "fp",
+    "filed", "accepted", "prevrpt", "detail", "instance",
+]
+NUM_COLS = [
+    "adsh", "tag", "version", "ddate", "qtrs", "uom", "segments",
+    "coreg", "value", "footnote",
+]
+
+
+def fsds_url(quarter: str) -> str:
+    q = quarter.strip().lower()
+    if len(q) != 6 or not q[:4].isdigit() or q[4] not in "q" or not q[5].isdigit():
+        raise ValueError("quarter esperado no formato YYYYqN, ex.: 2024q1")
+    return f"{BASE_URL}/{q}.zip"
+
+
+def download_fsds(quarter: str, cache_dir: str | Path,
+                  user_agent: Optional[str] = None, timeout: float = 120.0) -> Path:
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / f"{quarter.lower()}.zip"
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    ua = user_agent or os.getenv("PIT_SEC_USER_AGENT") or DEFAULT_USER_AGENT
+    resp = requests.get(fsds_url(quarter), headers={"User-Agent": ua}, timeout=timeout, stream=True)
+    resp.raise_for_status()
+    tmp = dest.with_suffix(".zip.tmp")
+    with open(tmp, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=1 << 16):
+            if chunk:
+                f.write(chunk)
+    tmp.replace(dest)
+    return dest
+
+
+def _member(zf: zipfile.ZipFile, name: str) -> str:
+    for n in zf.namelist():
+        if Path(n).name.lower() == name.lower():
+            return n
+    raise FileNotFoundError(f"{name} não encontrado no ZIP")
+
+
+def _read_member(zf: zipfile.ZipFile, name: str, usecols: list[str], chunksize: Optional[int] = None):
+    member = _member(zf, name)
+    with zf.open(member) as fh:
+        header = pd.read_csv(fh, sep="\t", nrows=0, encoding="latin1")
+    cols = [c for c in usecols if c in header.columns]
+    kw = dict(sep="\t", dtype=str, keep_default_na=False, na_values=[""],
+              usecols=cols, chunksize=chunksize, encoding="latin1")
+    # zipfile handle precisa ser reaberto para cada chamada
+    if chunksize is not None:
+        def gen():
+            with zf.open(member) as fh:
+                for chunk in pd.read_csv(fh, **kw):
+                    yield chunk
+        return gen()
+    with zf.open(member) as fh:
+        return pd.read_csv(fh, **kw)
+
+
+def _yes_no(series: pd.Series) -> pd.Series:
+    return series.astype(str).str.strip().str.upper().isin({"1", "TRUE", "Y", "YES"})
+
+
+def parse_fsds_filings(sub: pd.DataFrame, source: str,
+                       ingested_at: Optional[pd.Timestamp] = None) -> pd.DataFrame:
+    df = sub.copy()
+    now = ingested_at or pd.Timestamp.now(tz="UTC").tz_convert(None)
+    out = pd.DataFrame({
+        "source": source,
+        "adsh": df.get("adsh"),
+        "cik": df.get("cik").astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(10),
+        "name": df.get("name"),
+        "sic": df.get("sic"),
+        "form": df.get("form"),
+        "filed_date": pd.to_datetime(df.get("filed"), format="%Y%m%d", errors="coerce"),
+        "accepted_at": pd.to_datetime(df.get("accepted"), format="%Y-%m-%d %H:%M:%S", errors="coerce"),
+        "period": pd.to_datetime(df.get("period"), format="%Y%m%d", errors="coerce"),
+        "fy": pd.to_numeric(df.get("fy"), errors="coerce").astype("Int64"),
+        "fp": df.get("fp"),
+        "prevrpt": _yes_no(df.get("prevrpt", pd.Series(dtype=str))),
+        "detail": _yes_no(df.get("detail", pd.Series(dtype=str))),
+        "instance": df.get("instance"),
+        "primary_document": None,
+        "items": None,
+        "description": None,
+        "url": None,
+        "ingested_at": now,
+    })
+    inst = out["instance"].fillna("")
+    # URL só quando há instance document
+    out["url"] = [
+        f"https://www.sec.gov/Archives/edgar/data/{int(c)}/{str(a).replace('-', '')}/{i}"
+        if i and str(c).isdigit() else None
+        for c, a, i in zip(out["cik"], out["adsh"], inst)
+    ]
+    return out
+
+
+def parse_fsds_fundamentals(num: pd.DataFrame, source: str,
+                            ingested_at: Optional[pd.Timestamp] = None) -> pd.DataFrame:
+    df = num.copy()
+    now = ingested_at or pd.Timestamp.now(tz="UTC").tz_convert(None)
+    return pd.DataFrame({
+        "source": source,
+        "adsh": df.get("adsh"),
+        "tag": df.get("tag"),
+        "version": df.get("version"),
+        "ddate": pd.to_datetime(df.get("ddate"), format="%Y%m%d", errors="coerce"),
+        "qtrs": pd.to_numeric(df.get("qtrs"), errors="coerce").astype("Int64"),
+        "uom": df.get("uom"),
+        "segments": df.get("segments"),
+        "coreg": df.get("coreg"),
+        "value": pd.to_numeric(df.get("value"), errors="coerce"),
+        "footnote": df.get("footnote"),
+        "ingested_at": now,
+    })
+
+
+def import_fsds_zip(store, zip_path: str | Path, quarter: str,
+                    chunksize: int = 200_000, log: bool = True) -> Dict[str, int]:
+    """Importa um ZIP trimestral FSDS para o PitStore."""
+    path = Path(zip_path)
+    source = f"sec_fsds:{quarter.lower()}"
+    checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+    n_filings = n_fund = 0
+    with zipfile.ZipFile(path) as zf:
+        sub = _read_member(zf, "sub.txt", SUB_COLS)
+        filings = parse_fsds_filings(sub, source)
+        n_filings = store.import_filings(filings, source=source, replace=True)
+        store.delete_fundamentals_source(source)
+        for chunk in _read_member(zf, "num.txt", NUM_COLS, chunksize=chunksize):
+            fund = parse_fsds_fundamentals(chunk, source)
+            n_fund += store.import_fundamentals(fund, source=source, replace=False)
+    if log:
+        store.log_ingest("sec_fsds", quarter.lower(), fsds_url(quarter),
+                         n_filings + n_fund, checksum)
+    return {"filings": n_filings, "fundamentals": n_fund}
