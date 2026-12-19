@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Tuple
@@ -106,7 +108,7 @@ def parse_fsds_filings(sub: pd.DataFrame, source: str,
         "sic": df.get("sic"),
         "form": df.get("form"),
         "filed_date": pd.to_datetime(df.get("filed"), format="%Y%m%d", errors="coerce"),
-        "accepted_at": pd.to_datetime(df.get("accepted"), format="%Y-%m-%d %H:%M:%S", errors="coerce"),
+        "accepted_at": pd.to_datetime(df.get("accepted"), errors="coerce"),
         "period": pd.to_datetime(df.get("period"), format="%Y%m%d", errors="coerce"),
         "fy": pd.to_numeric(df.get("fy"), errors="coerce").astype("Int64"),
         "fp": df.get("fp"),
@@ -154,7 +156,7 @@ def import_fsds_zip(store, zip_path: str | Path, quarter: str,
     """Importa um ZIP trimestral FSDS para o PitStore."""
     path = Path(zip_path)
     source = f"sec_fsds:{quarter.lower()}"
-    checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+    checksum = _sha256_file(path)
     n_filings = n_fund = 0
     with zipfile.ZipFile(path) as zf:
         sub = _read_member(zf, "sub.txt", SUB_COLS)
@@ -179,3 +181,118 @@ def quarter_range(start: str, end: str) -> list[str]:
     if a > b:
         raise ValueError("start deve ser <= end")
     return [f"{i // 4:04d}q{i % 4 + 1}" for i in range(a, b + 1)]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_member(zf: zipfile.ZipFile, name: str, dest_dir: Path) -> Path:
+    member = _member(zf, name)
+    dest = dest_dir / name.lower()
+    with zf.open(member) as src, open(dest, "wb") as dst:
+        shutil.copyfileobj(src, dst, length=1 << 20)
+    return dest
+
+
+def import_fsds_zip_fast(store, zip_path: str | Path, quarter: str,
+                         log: bool = True) -> Dict[str, int]:
+    """Importa o ZIP FSDS via DuckDB read_csv direto (caminho de produção).
+
+    Mais rápido que o parser pandas para bases completas; em qualquer falha cai
+    automaticamente para `import_fsds_zip` (mantido para compatibilidade/testes).
+    """
+    path = Path(zip_path)
+    source = f"sec_fsds:{quarter.lower()}"
+    checksum = _sha256_file(path)
+    q = quarter.lower()
+    tmp = Path(tempfile.mkdtemp(prefix="pit_fsds_"))
+    con = None
+    try:
+        with zipfile.ZipFile(path) as zf:
+            sub_path = _extract_member(zf, "sub.txt", tmp)
+            num_path = _extract_member(zf, "num.txt", tmp)
+        now = pd.Timestamp.now(tz="UTC").tz_convert(None).to_pydatetime()
+        con = store._connect()
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM fundamentals WHERE source = ?", [source])
+        con.execute("DELETE FROM filings WHERE source = ?", [source])
+        sp = str(sub_path).replace("'", "''")
+        np = str(num_path).replace("'", "''")
+        con.execute(f"""
+            INSERT INTO filings (
+                source, adsh, cik, name, sic, form, filed_date, accepted_at,
+                period, fy, fp, prevrpt, detail, instance, primary_document,
+                items, description, url, ingested_at
+            )
+            SELECT
+                ? AS source,
+                adsh,
+                lpad(trim(cik), 10, '0') AS cik,
+                name, sic, form,
+                TRY_STRPTIME(trim(filed), '%Y%m%d')::DATE AS filed_date,
+                COALESCE(
+                    TRY_STRPTIME(trim(accepted), '%Y-%m-%d %H:%M:%S.%f'),
+                    TRY_STRPTIME(trim(accepted), '%Y-%m-%d %H:%M:%S')
+                )::TIMESTAMP AS accepted_at,
+                TRY_STRPTIME(trim(period), '%Y%m%d')::DATE AS period,
+                TRY_CAST(NULLIF(trim(fy), '') AS INTEGER) AS fy,
+                fp,
+                CASE WHEN trim(prevrpt) IN ('1', 'TRUE', 'true') THEN true ELSE false END AS prevrpt,
+                CASE WHEN trim(detail) IN ('1', 'TRUE', 'true') THEN true ELSE false END AS detail,
+                instance, NULL AS primary_document, NULL AS items, NULL AS description,
+                CASE WHEN instance IS NOT NULL AND trim(instance) <> ''
+                     THEN 'https://www.sec.gov/Archives/edgar/data/'
+                          || CAST(TRY_CAST(cik AS BIGINT) AS VARCHAR) || '/'
+                          || replace(adsh, '-', '') || '/' || instance
+                     ELSE NULL END AS url,
+                ? AS ingested_at
+            FROM read_csv('{sp}', delim='\t', header=true, quote='"', escape='"',
+                          all_varchar=true)
+            WHERE adsh IS NOT NULL AND trim(adsh) <> ''
+        """, [source, now])
+        con.execute(f"""
+            INSERT INTO fundamentals (
+                source, adsh, tag, version, ddate, qtrs, uom, segments, coreg,
+                value, footnote, ingested_at
+            )
+            SELECT
+                ? AS source,
+                adsh, tag, version,
+                TRY_STRPTIME(trim(ddate), '%Y%m%d')::DATE AS ddate,
+                TRY_CAST(NULLIF(trim(qtrs), '') AS INTEGER) AS qtrs,
+                uom, segments, coreg,
+                TRY_CAST(NULLIF(trim(value), '') AS DOUBLE) AS value,
+                footnote,
+                ? AS ingested_at
+            FROM read_csv('{np}', delim='\t', header=true, quote='"', escape='"',
+                          all_varchar=true)
+            WHERE adsh IS NOT NULL AND trim(adsh) <> ''
+        """, [source, now])
+        n_filings = int(con.execute(
+            "SELECT COUNT(*) FROM filings WHERE source = ?", [source]).fetchone()[0])
+        n_fund = int(con.execute(
+            "SELECT COUNT(*) FROM fundamentals WHERE source = ?", [source]).fetchone()[0])
+        con.execute("COMMIT")
+        if log:
+            store.log_ingest("sec_fsds", q, fsds_url(q), n_filings + n_fund, checksum)
+        return {"filings": n_filings, "fundamentals": n_fund}
+    except Exception as exc:
+        if con is not None:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+        print(f"aviso: import FSDS rápido falhou para {quarter} ({type(exc).__name__}: {exc}); usando parser pandas", flush=True)
+        return import_fsds_zip(store, path, quarter, log=log)
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)

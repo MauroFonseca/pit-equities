@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
@@ -108,12 +109,28 @@ def cmd_fetch_sec_fsds(args) -> int:
     quarters = list(dict.fromkeys(quarters))
     if not quarters:
         raise ValueError("informe --quarter ou --start/--end")
+    pending = []
     for quarter in quarters:
         if args.skip_loaded and store.has_ingest("sec_fsds", quarter):
             print(f"FSDS {quarter}: já importado; pulando")
             continue
-        path = sec_fsds.download_fsds(quarter, cache, user_agent=args.user_agent)
-        counts = sec_fsds.import_fsds_zip(store, path, quarter, chunksize=args.chunksize)
+        pending.append(quarter)
+    if not pending:
+        return 0
+    workers = max(1, min(int(args.workers), 6))
+    # pré-baixa em paralelo (respeitando o fair access; poucos workers), importa em ordem
+    paths: dict[str, Path] = {}
+    if workers > 1 and len(pending) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {q: pool.submit(sec_fsds.download_fsds, q, cache, args.user_agent) for q in pending}
+            for q in pending:
+                paths[q] = futs[q].result()
+    else:
+        for q in pending:
+            paths[q] = sec_fsds.download_fsds(q, cache, user_agent=args.user_agent)
+    for quarter in pending:
+        path = paths[quarter]
+        counts = sec_fsds.import_fsds_zip_fast(store, path, quarter)
         print(f"FSDS {quarter}: {counts['filings']} filings, {counts['fundamentals']} fatos numéricos")
         if args.delete_zip:
             path.unlink(missing_ok=True)
@@ -196,7 +213,8 @@ def build_parser() -> argparse.ArgumentParser:
     fs.add_argument("--delete-zip", action="store_true", help="remove o ZIP após importar")
     fs.add_argument("--cache-dir", default=None)
     fs.add_argument("--user-agent", default=None)
-    fs.add_argument("--chunksize", type=int, default=200_000)
+    fs.add_argument("--workers", type=int, default=4, help="downloads paralelos (máx. 6)")
+    fs.add_argument("--chunksize", type=int, default=200_000, help="(legado; ignorado no import rápido)")
     fs.set_defaults(func=cmd_fetch_sec_fsds)
 
     ss = sub.add_parser("fetch-sec-submissions", help="Baixa e importa submissions da SEC por CIK")

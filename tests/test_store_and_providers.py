@@ -97,7 +97,7 @@ def _make_fsds_zip(tmp_path: Path) -> Path:
     sub = (
         "adsh\tcik\tname\tsic\tform\tperiod\tfy\tfp\tfiled\taccepted\tprevrpt\tdetail\tinstance\n"
         "0000320193-23-000106\t320193\tAPPLE INC\t3571\t10-K\t20230930\t2023\tFY\t20231103\t2023-11-03 06:01:00\t0\t1\taapl-20230930.xml\n"
-        "0000320193-24-000005\t320193\tAPPLE INC\t3571\t10-K/A\t20230930\t2023\tFY\t20240105\t2024-01-05 09:00:00\t0\t1\taapl-20230930-a.xml\n"
+        "0000320193-24-000005\t320193\tAPPLE INC\t3571\t10-K/A\t20230930\t2023\tFY\t20240105\t2024-01-05 09:00:00.0\t0\t1\taapl-20230930-a.xml\n"
         "0000320193-24-000010\t320193\tAPPLE INC\t3571\t10-Q\t20231230\t2024\tQ1\t20240202\t2024-02-02 17:00:00\t0\t1\taapl-20231230.xml\n"
     )
     num = (
@@ -394,3 +394,21 @@ def test_quarter_normalization_rejects_invalid_and_pads_year():
     with pytest.raises(ValueError):
         quarter_range("0999q4", "1000q1")
     assert quarter_range("2009q4", "2010q1") == ["2009q4", "2010q1"]
+
+
+def test_import_fsds_zip_fast_matches_pandas_import(tmp_path):
+    z = _make_fsds_zip(tmp_path)
+    store = PitStore(tmp_path / "fast.duckdb")
+    counts = sec_fsds.import_fsds_zip_fast(store, z, "2024q1")
+    assert counts == {"filings": 3, "fundamentals": 4}
+    # consultas PIT funcionam no caminho rápido (mesmo comportamento do parser pandas)
+    df = store.fundamentals_as_of("2023-12-31", cik=320193, tags=["Assets"])
+    assert len(df) == 1 and df.iloc[0]["value"] == pytest.approx(352583000000.0)
+    df2 = store.fundamentals_as_of("2024-01-10", cik=320193, tags=["Assets"])
+    assert df2.iloc[0]["value"] == pytest.approx(352600000000.0)
+    assert store.has_ingest("sec_fsds", "2024q1")
+    assert store.loaded_quarters() == ["2024q1"]
+    # accepted com sufixo .0 do FSDS real precisa ser preservado (não NULL)
+    f = store.filings_as_of("2024-02-03", cik="320193", forms=["10-K/A"])
+    assert pd.notna(f.iloc[0]["accepted_at"])
+    assert f.iloc[0]["prevrpt"] == False  # noqa: E712
