@@ -80,7 +80,8 @@ def cmd_import_universe(args) -> int:
 def cmd_import_prices(args) -> int:
     store = _store(args)
     df = read_prices_file(args.path, wide=args.wide, source=args.source)
-    n = store.import_prices(df, source=args.source or df["source"].iloc[0] if len(df) else "local")
+    src = args.source or (df["source"].iloc[0] if len(df) else "local")
+    n = store.import_prices(df, source=src)
     print(f"preços importados: {n} linhas")
     return 0
 

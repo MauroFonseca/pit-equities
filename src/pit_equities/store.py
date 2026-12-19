@@ -61,6 +61,32 @@ def _as_timestamp(value: Any) -> Optional[datetime]:
     return None if pd.isna(ts) else ts.to_pydatetime()
 
 
+def _need_date(value: Any, name: str) -> Optional[date]:
+    if value is None:
+        return None
+    d = _as_date(value)
+    if d is None:
+        raise ValueError(f"{name} inválida: {value!r}")
+    return d
+
+
+def _normalize_ciks(cik: Any) -> Optional[List[str]]:
+    from numbers import Integral
+    if cik is None:
+        return None
+    if isinstance(cik, (str, Integral)):
+        vals = [cik]
+    else:
+        vals = list(cik)
+    out: List[str] = []
+    for c in vals:
+        text = str(c).strip()
+        if not text:
+            continue
+        out.append(text.zfill(10) if text.isdigit() else text)
+    return out
+
+
 def _clean_str(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -117,6 +143,8 @@ class PitStore:
         return len(work)
 
     def import_securities(self, df: pd.DataFrame, replace_source: Optional[str] = None) -> int:
+        if df is None or df.empty:
+            return 0
         cols = ["entity_id", "cik", "figi", "symbol", "name", "exchange",
                 "share_class", "source", "updated_at"]
         work = df.copy()
@@ -137,6 +165,8 @@ class PitStore:
             con.close()
 
     def import_aliases(self, df: pd.DataFrame, replace_source: Optional[str] = None) -> int:
+        if df is None or df.empty:
+            return 0
         cols = ["symbol", "entity_id", "valid_from", "valid_to", "source", "retrieved_at"]
         work = df.copy()
         if "retrieved_at" not in work:
@@ -161,6 +191,8 @@ class PitStore:
     def import_universe(self, df: pd.DataFrame, index_name: str,
                         source: str, replace: bool = True) -> int:
         """Importa intervalos de universidade [valid_from, valid_to)."""
+        if df is None or df.empty:
+            return 0
         cols = ["index_name", "symbol", "entity_id", "valid_from", "valid_to",
                 "source", "retrieved_at"]
         work = df.copy()
@@ -193,6 +225,8 @@ class PitStore:
             con.close()
 
     def import_prices(self, df: pd.DataFrame, source: str, replace: bool = True) -> int:
+        if df is None or df.empty:
+            return 0
         cols = PRICE_COLUMNS
         work = df.copy()
         if "ticker" not in work and "symbol" in work:
@@ -226,6 +260,8 @@ class PitStore:
             con.close()
 
     def import_filings(self, df: pd.DataFrame, source: str, replace: bool = True) -> int:
+        if df is None or df.empty:
+            return 0
         cols = FILING_COLUMNS
         work = df.copy()
         work["source"] = work.get("source", source)
@@ -259,6 +295,8 @@ class PitStore:
 
     def import_fundamentals(self, df: pd.DataFrame, source: str,
                             replace: bool = True) -> int:
+        if df is None or df.empty:
+            return 0
         cols = FUND_COLUMNS
         work = df.copy()
         work["source"] = work.get("source", source)
@@ -307,7 +345,7 @@ class PitStore:
     # ------------------------------------------------------------------- reads
     def universe_as_of(self, index_name: str, as_of: str | date) -> pd.DataFrame:
         """Constituintes do índice no fechamento de `as_of`."""
-        d = _as_date(as_of)
+        d = _need_date(as_of, "as_of")
         con = self._connect()
         try:
             return con.execute(
@@ -381,14 +419,17 @@ class PitStore:
             tickers = [tickers]
         if tickers is not None:
             tickers = [str(t).upper().strip() for t in tickers]
-        eff_end = min([d for d in (_as_date(end), _as_date(as_of)) if d is not None], default=None)
+        end_d = _need_date(end, "end")
+        as_of_d = _need_date(as_of, "as_of")
+        start_d = _need_date(start, "start")
+        eff_end = min([d for d in (end_d, as_of_d) if d is not None], default=None)
         if eff_end is None:
             eff_end = date.today()
         conds = ["date <= ?"]
         params: List[Any] = [eff_end]
-        if start is not None:
+        if start_d is not None:
             conds.append("date >= ?")
-            params.append(_as_date(start))
+            params.append(start_d)
         if tickers is not None:
             if not tickers:
                 return pd.DataFrame(columns=[
@@ -436,12 +477,13 @@ class PitStore:
         (comparando `filed_date`, `accepted_at`, `adsh` — uma restatement
         posterior não aparece antes da sua própria data).
         """
-        d = _as_date(as_of)
+        d = _need_date(as_of, "as_of")
         conds = ["f.filed_date <= ?"]
         params: List[Any] = [d]
-        if cik is not None:
-            ciks = [cik] if isinstance(cik, str) else list(cik)
-            ciks = [str(c).strip().zfill(10) if str(c).strip().isdigit() else str(c).strip() for c in ciks]
+        ciks = _normalize_ciks(cik)
+        if ciks is not None:
+            if not ciks:
+                return pd.DataFrame()
             placeholders = ", ".join(["?"] * len(ciks))
             conds.append(f"f.cik IN ({placeholders})")
             params.extend(ciks)
@@ -483,15 +525,16 @@ class PitStore:
                       forms: Sequence[str] | None = None,
                       since: str | date | None = None) -> pd.DataFrame:
         """Submissões conhecidas até `as_of` (deduplica fontes por `adsh`)."""
-        d = _as_date(as_of)
+        d = _need_date(as_of, "as_of")
         conds = ["filed_date <= ?"]
         params: List[Any] = [d]
         if since is not None:
             conds.append("filed_date >= ?")
-            params.append(_as_date(since))
-        if cik is not None:
-            ciks = [cik] if isinstance(cik, str) else list(cik)
-            ciks = [str(c).strip().zfill(10) if str(c).strip().isdigit() else str(c).strip() for c in ciks]
+            params.append(_need_date(since, "since"))
+        ciks = _normalize_ciks(cik)
+        if ciks is not None:
+            if not ciks:
+                return pd.DataFrame()
             placeholders = ", ".join(["?"] * len(ciks))
             conds.append(f"cik IN ({placeholders})")
             params.extend(ciks)
@@ -538,35 +581,60 @@ class PitStore:
             con.close()
         return None
 
-    def resolve_symbols(self, symbols: Sequence[str],
+    def resolve_symbols(self, symbols: Sequence[str] | str,
                         as_of: str | date | None = None) -> pd.DataFrame:
-        """Mapeia símbolos para (entity_id, cik) na data informada."""
-        d = _as_date(as_of or date.today())
+        """Mapeia símbolos para (entity_id, cik) na data informada.
+
+        Prioriza SEMPRE o vínculo exato alias.entity_id -> securities.entity_id
+        (evita atribuir o CIK da empresa nova quando um ticker foi reutilizado);
+        o fallback por símbolo só é usado se não houver security para a entidade.
+        """
+        if isinstance(symbols, str):
+            symbols = [symbols]
+        d = _need_date(as_of, "as_of") or date.today()
         syms = [str(s).upper().strip() for s in symbols]
         if not syms:
             return pd.DataFrame(columns=["symbol", "entity_id", "cik", "name"])
         con = self._connect()
         try:
             placeholders = ", ".join(["?"] * len(syms))
-            rows = con.execute(
+            aliases = con.execute(
                 f"""
-                SELECT a.symbol, a.entity_id,
-                       s.cik, s.name
+                SELECT UPPER(a.symbol) AS symbol, a.entity_id, a.valid_from, a.valid_to
                 FROM ticker_aliases a
-                LEFT JOIN securities s
-                  ON s.entity_id = a.entity_id OR (s.symbol = a.symbol AND s.cik IS NOT NULL)
                 WHERE UPPER(a.symbol) IN ({placeholders})
                   AND (a.valid_from IS NULL OR a.valid_from <= ?)
                   AND (a.valid_to IS NULL OR a.valid_to > ?)
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY a.symbol, a.entity_id
-                    ORDER BY a.valid_from DESC NULLS LAST, s.updated_at DESC NULLS LAST
-                ) = 1
-                ORDER BY a.symbol
+                ORDER BY UPPER(a.symbol),
+                         CASE WHEN a.valid_from IS NULL THEN 1 ELSE 0 END,
+                         a.valid_from DESC, a.entity_id
                 """,
                 syms + [d, d],
             ).df()
-            return rows
+            rows = []
+            seen = set()
+            for rec in aliases.itertuples(index=False):
+                sym = str(rec.symbol).upper().strip()
+                if sym in seen:
+                    continue
+                seen.add(sym)
+                sec = con.execute(
+                    """SELECT cik, name FROM securities
+                       WHERE entity_id = ? AND cik IS NOT NULL
+                       ORDER BY updated_at DESC NULLS LAST LIMIT 1""",
+                    [rec.entity_id],
+                ).fetchone()
+                if not sec:
+                    sec = con.execute(
+                        """SELECT cik, name FROM securities
+                           WHERE UPPER(symbol) = ? AND cik IS NOT NULL
+                           ORDER BY updated_at DESC NULLS LAST LIMIT 1""",
+                        [sym],
+                    ).fetchone()
+                cik_val, name_val = (sec[0], sec[1]) if sec else (None, None)
+                rows.append({"symbol": sym, "entity_id": rec.entity_id,
+                             "cik": cik_val, "name": name_val})
+            return pd.DataFrame(rows, columns=["symbol", "entity_id", "cik", "name"])
         finally:
             con.close()
 
@@ -575,6 +643,8 @@ class PitStore:
                                        tags: Sequence[str] | None = None,
                                        forms: Sequence[str] | None = None) -> pd.DataFrame:
         """Atalho: resolve símbolos->CIKs (aliases) e consulta fundamentos as-of."""
+        if isinstance(symbols, str):
+            symbols = [symbols]
         mapping = self.resolve_symbols(symbols, as_of=as_of)
         ciks = sorted(set(mapping["cik"].dropna().astype(str)))
         if not ciks:
@@ -585,17 +655,16 @@ class PitStore:
         return df
 
     def security_as_of(self, symbol: str, as_of: str | date | None = None) -> pd.DataFrame:
-        d = _as_date(as_of or date.today())
+        """Metadados atuais do símbolo (não é bitemporal: use resolve_symbols/ticker_aliases para histórico)."""
         con = self._connect()
         try:
             return con.execute(
                 """
                 SELECT * FROM securities
                 WHERE UPPER(symbol) = UPPER(?)
-                  AND (updated_at IS NULL OR CAST(updated_at AS DATE) <= ?)
-                ORDER BY updated_at DESC
+                ORDER BY updated_at DESC NULLS LAST
                 """,
-                [symbol, d],
+                [symbol],
             ).df()
         finally:
             con.close()

@@ -60,7 +60,7 @@ pit-equities --data-dir data fetch-sec-submissions --cik 320193
 # 5) Mapa ticker atual -> CIK (company_tickers.json da SEC)
 pit-equities --data-dir data fetch-sec-company-tickers
 
-# 5) Consultas point-in-time
+# 6) Consultas point-in-time
 pit-equities --data-dir data query --kind universe --index SP500 --as-of 2020-03-23
 pit-equities --data-dir data query --kind fundamentals --as-of 2024-06-28 --cik 320193 --tags Assets Revenues
 # também disponível: `--format fja-start-end` (CSV ticker,start_date,end_date)

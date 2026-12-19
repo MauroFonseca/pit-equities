@@ -257,3 +257,64 @@ def test_company_tickers_links_symbol_to_cik_and_fundamentals(tmp_path):
     assert not df.empty
     assert df.iloc[0]["symbol"] == "AAPL"
     assert df.iloc[0]["value"] == pytest.approx(352600000000.0)
+
+
+def test_resolve_symbols_prefers_exact_entity_on_ticker_reuse(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    now = pd.Timestamp("2024-01-01")
+    store.import_securities(pd.DataFrame([
+        {"entity_id": "CIK0000000001", "cik": "0000000001", "symbol": "XYZ",
+         "name": "Old Co", "source": "t", "updated_at": now - pd.Timedelta(days=10)},
+        {"entity_id": "CIK0000000002", "cik": "0000000002", "symbol": "XYZ",
+         "name": "New Co", "source": "t", "updated_at": now},
+    ]))
+    store.import_aliases(pd.DataFrame([
+        {"symbol": "XYZ", "entity_id": "CIK0000000001", "valid_from": "2020-01-01",
+         "valid_to": "2023-12-31", "source": "t"},
+        {"symbol": "XYZ", "entity_id": "CIK0000000002", "valid_from": "2024-01-01",
+         "valid_to": None, "source": "t"},
+    ]))
+    old = store.resolve_symbols(["XYZ"], as_of="2021-01-01")
+    assert old.iloc[0]["cik"] == "0000000001"
+    new = store.resolve_symbols(["XYZ"], as_of="2024-06-01")
+    assert new.iloc[0]["cik"] == "0000000002"
+    # string única não itera caracteres
+    assert store.resolve_symbols("XYZ", as_of="2024-06-01").iloc[0]["cik"] == "0000000002"
+
+
+def test_cik_accepts_int_and_single_symbol_str(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    zpath = _make_fsds_zip(tmp_path)
+    sec_fsds.import_fsds_zip(store, zpath, "2024q1")
+    assert len(store.fundamentals_as_of("2023-12-31", cik=320193, tags=["Assets"])) == 1
+    assert len(store.filings_as_of("2023-12-31", cik=320193)) == 1
+    ct = tmp_path / "ct.json"
+    ct.write_text(json.dumps({"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"}}))
+    from pit_equities.providers.sec_company_tickers import import_company_tickers_file
+    import_company_tickers_file(store, ct)
+    df = store.fundamentals_for_symbols_as_of("2023-12-31", "AAPL", tags=["Assets"])
+    assert not df.empty and df.iloc[0]["symbol"] == "AAPL"
+
+
+def test_invalid_as_of_raises_and_empty_import_is_noop(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    store.import_prices(pd.DataFrame({
+        "ticker": ["A"], "date": ["2024-01-02"], "close": [1.0],
+    }), source="s")
+    with pytest.raises(ValueError):
+        store.prices_as_of(["A"], as_of="data-invalida")
+    with pytest.raises(ValueError):
+        store.universe_as_of("SP500", "not-a-date")
+    # importar DataFrame vazio não apaga o source existente
+    assert store.import_prices(pd.DataFrame(), source="s") == 0
+    assert store.quality_report()["price_rows"] == 1
+
+
+def test_security_as_of_ignores_ingestion_timestamp(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    store.import_securities(pd.DataFrame([
+        {"entity_id": "CIK1", "cik": "0000000001", "symbol": "AAA", "name": "AAA Co",
+         "source": "t", "updated_at": "2026-01-01"},
+    ]))
+    df = store.security_as_of("AAA", as_of="2020-01-01")
+    assert len(df) == 1 and df.iloc[0]["name"] == "AAA Co"
