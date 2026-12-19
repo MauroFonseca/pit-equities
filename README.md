@@ -53,6 +53,7 @@ pit-equities --data-dir data import-prices --path wide.csv --wide --source "meu_
 # 3) Fundamentos as-filed (ZIP trimestral oficial da SEC; ~120MB por trimestre)
 export PIT_SEC_USER_AGENT="SeuApp/0.1 seu-email@exemplo.com"
 pit-equities --data-dir data fetch-sec-fsds --quarter 2024q1
+# bulk (inclusive, retomável): --start 2010q1 --end 2026q4 --skip-loaded --delete-zip
 
 # 4) Metadados/identidade/filings recentes por CIK (SEC submissions)
 pit-equities --data-dir data fetch-sec-submissions --cik 320193

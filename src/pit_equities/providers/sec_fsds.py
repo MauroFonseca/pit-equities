@@ -32,10 +32,17 @@ NUM_COLS = [
 ]
 
 
+def normalize_quarter(quarter: str) -> str:
+    q = str(quarter).strip().lower()
+    if len(q) != 6 or not q[:4].isdigit() or q[4] != "q" or q[5] not in "1234":
+        raise ValueError("quarter esperado no formato YYYYqN (q1-q4), ex.: 2024q1")
+    if int(q[:4]) < 2009:
+        raise ValueError("FSDS começa em 2009q1")
+    return q
+
+
 def fsds_url(quarter: str) -> str:
-    q = quarter.strip().lower()
-    if len(q) != 6 or not q[:4].isdigit() or q[4] not in "q" or not q[5].isdigit():
-        raise ValueError("quarter esperado no formato YYYYqN, ex.: 2024q1")
+    q = normalize_quarter(quarter)
     return f"{BASE_URL}/{q}.zip"
 
 
@@ -161,3 +168,14 @@ def import_fsds_zip(store, zip_path: str | Path, quarter: str,
         store.log_ingest("sec_fsds", quarter.lower(), fsds_url(quarter),
                          n_filings + n_fund, checksum)
     return {"filings": n_filings, "fundamentals": n_fund}
+
+
+def quarter_range(start: str, end: str) -> list[str]:
+    """Lista trimestres YYYYqN inclusivos entre start e end."""
+    def idx(q: str) -> int:
+        q = normalize_quarter(q)
+        return int(q[:4]) * 4 + int(q[5]) - 1
+    a, b = idx(start), idx(end)
+    if a > b:
+        raise ValueError("start deve ser <= end")
+    return [f"{i // 4:04d}q{i % 4 + 1}" for i in range(a, b + 1)]

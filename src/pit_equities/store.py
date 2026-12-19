@@ -334,6 +334,27 @@ class PitStore:
         finally:
             con.close()
 
+    def has_ingest(self, dataset: str, source_key: str) -> bool:
+        con = self._connect()
+        try:
+            row = con.execute(
+                "SELECT COUNT(*) FROM ingest_log WHERE dataset = ? AND source_key = ?",
+                [dataset, source_key],
+            ).fetchone()
+            return bool(row and row[0])
+        finally:
+            con.close()
+
+    def loaded_quarters(self) -> list[str]:
+        con = self._connect()
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT source_key FROM ingest_log WHERE dataset = 'sec_fsds' ORDER BY source_key"
+            ).fetchall()
+            return [r[0] for r in rows]
+        finally:
+            con.close()
+
     def set_meta(self, key: str, value: str) -> None:
         con = self._connect()
         try:

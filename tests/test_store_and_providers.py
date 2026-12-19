@@ -369,3 +369,28 @@ def test_resolve_symbols_fallback_rules_and_null_alias_order(tmp_path):
     ]))
     out3 = store.resolve_symbols(["DUP"], as_of="2026-02-01")
     assert out3.iloc[0]["entity_id"] == "CIK0000000002"
+
+
+def test_quarter_range_and_loaded_quarters(tmp_path):
+    from pit_equities.providers.sec_fsds import quarter_range
+    assert quarter_range("2023q4", "2024q2") == ["2023q4", "2024q1", "2024q2"]
+    with pytest.raises(ValueError):
+        quarter_range("2024q2", "2024q1")
+    store = PitStore(tmp_path / "pit.duckdb")
+    assert store.loaded_quarters() == []
+    store.log_ingest("sec_fsds", "2024q1", "url", 10, "x")
+    assert store.has_ingest("sec_fsds", "2024q1")
+    assert store.loaded_quarters() == ["2024q1"]
+
+
+def test_quarter_normalization_rejects_invalid_and_pads_year():
+    from pit_equities.providers.sec_fsds import fsds_url, normalize_quarter, quarter_range
+    assert normalize_quarter("2024Q4") == "2024q4"
+    for bad in ["2024q0", "2024q5", "2008q4", "24q1", "abcd"]:
+        with pytest.raises(ValueError):
+            normalize_quarter(bad)
+        with pytest.raises(ValueError):
+            fsds_url(bad)
+    with pytest.raises(ValueError):
+        quarter_range("0999q4", "1000q1")
+    assert quarter_range("2009q4", "2010q1") == ["2009q4", "2010q1"]

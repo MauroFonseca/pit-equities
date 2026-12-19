@@ -98,10 +98,25 @@ def cmd_fetch_company_tickers(args) -> int:
 def cmd_fetch_sec_fsds(args) -> int:
     store = _store(args)
     cache = Path(args.cache_dir) if args.cache_dir else Path(args.data_dir) / "sec_fsds"
-    for quarter in args.quarter:
+    quarters: list[str] = []
+    if args.quarter:
+        quarters.extend(sec_fsds.normalize_quarter(q) for q in args.quarter)
+    if args.start or args.end:
+        if not (args.start and args.end):
+            raise ValueError("--start e --end devem ser usados juntos")
+        quarters.extend(sec_fsds.quarter_range(args.start, args.end))
+    quarters = list(dict.fromkeys(quarters))
+    if not quarters:
+        raise ValueError("informe --quarter ou --start/--end")
+    for quarter in quarters:
+        if args.skip_loaded and store.has_ingest("sec_fsds", quarter):
+            print(f"FSDS {quarter}: já importado; pulando")
+            continue
         path = sec_fsds.download_fsds(quarter, cache, user_agent=args.user_agent)
         counts = sec_fsds.import_fsds_zip(store, path, quarter, chunksize=args.chunksize)
         print(f"FSDS {quarter}: {counts['filings']} filings, {counts['fundamentals']} fatos numéricos")
+        if args.delete_zip:
+            path.unlink(missing_ok=True)
     return 0
 
 
@@ -173,8 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--user-agent", default=None)
     tc.set_defaults(func=cmd_fetch_company_tickers)
 
-    fs = sub.add_parser("fetch-sec-fsds", help="Baixa e importa ZIP trimestral da SEC FSDS")
-    fs.add_argument("--quarter", nargs="+", required=True, help="ex.: 2024q1")
+    fs = sub.add_parser("fetch-sec-fsds", help="Baixa e importa ZIPs trimestrais da SEC FSDS")
+    fs.add_argument("--quarter", nargs="*", help="ex.: 2024q1 2024q2")
+    fs.add_argument("--start", default=None, help="início do intervalo YYYYqN (inclusive)")
+    fs.add_argument("--end", default=None, help="fim do intervalo YYYYqN (inclusive)")
+    fs.add_argument("--skip-loaded", action="store_true", help="pula trimestres já importados")
+    fs.add_argument("--delete-zip", action="store_true", help="remove o ZIP após importar")
     fs.add_argument("--cache-dir", default=None)
     fs.add_argument("--user-agent", default=None)
     fs.add_argument("--chunksize", type=int, default=200_000)
