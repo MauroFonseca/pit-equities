@@ -318,3 +318,54 @@ def test_security_as_of_ignores_ingestion_timestamp(tmp_path):
     ]))
     df = store.security_as_of("AAA", as_of="2020-01-01")
     assert len(df) == 1 and df.iloc[0]["name"] == "AAA Co"
+
+
+def test_date_validation_covers_resolve_ticker_changes_and_coverage(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    with pytest.raises(ValueError):
+        store.resolve_ticker("AAPL", as_of="not-a-date")
+    with pytest.raises(ValueError):
+        store.universe_changes("SP500", start="not-a-date")
+    with pytest.raises(ValueError):
+        store.coverage_report("SP500", end="not-a-date")
+    with pytest.raises(ValueError):
+        store.prices_as_of(["AAPL"], start="not-a-date")
+    with pytest.raises(ValueError):
+        store.fundamentals_as_of("not-a-date")
+    with pytest.raises(ValueError):
+        store.filings_as_of("not-a-date")
+
+
+def test_resolve_symbols_fallback_rules_and_null_alias_order(tmp_path):
+    store = PitStore(tmp_path / "pit.duckdb")
+    t1 = pd.Timestamp("2026-01-01")
+    t2 = pd.Timestamp("2026-02-01")
+    # entidade sem linha em securities -> fallback por símbolo
+    store.import_aliases(pd.DataFrame([
+        {"symbol": "ORPH", "entity_id": "CIK0000000999", "source": "t", "retrieved_at": t1},
+    ]))
+    store.import_securities(pd.DataFrame([
+        {"entity_id": "CIK0000000001", "cik": "0000000001", "symbol": "ORPH",
+         "name": "Other Co", "source": "t", "updated_at": t2},
+    ]))
+    out = store.resolve_symbols(["ORPH"], as_of="2026-02-01")
+    assert out.iloc[0]["cik"] == "0000000001"
+    # entidade presente em securities mas com cik nulo NÃO cai no fallback de outra empresa
+    store.import_securities(pd.DataFrame([
+        {"entity_id": "CIK0000000888", "cik": None, "symbol": "NOCIK",
+         "name": "No Cik Entity", "source": "t", "updated_at": t2},
+        {"entity_id": "CIK0000000777", "cik": "0000000777", "symbol": "NOCIK",
+         "name": "Wrong Fallback", "source": "t", "updated_at": t2},
+    ]))
+    store.import_aliases(pd.DataFrame([
+        {"symbol": "NOCIK", "entity_id": "CIK0000000888", "source": "t", "retrieved_at": t1},
+    ]))
+    out2 = store.resolve_symbols(["NOCIK"], as_of="2026-02-01")
+    assert pd.isna(out2.iloc[0]["cik"])
+    # aliases sem vigência: desempata por retrieved_at mais recente
+    store.import_aliases(pd.DataFrame([
+        {"symbol": "DUP", "entity_id": "CIK0000000001", "source": "old", "retrieved_at": t1},
+        {"symbol": "DUP", "entity_id": "CIK0000000002", "source": "new", "retrieved_at": t2},
+    ]))
+    out3 = store.resolve_symbols(["DUP"], as_of="2026-02-01")
+    assert out3.iloc[0]["entity_id"] == "CIK0000000002"

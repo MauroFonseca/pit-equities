@@ -386,12 +386,14 @@ class PitStore:
         """Eventos de entrada/saída (início/fim de intervalo) no período."""
         conds = ["index_name = ?"]
         params: List[Any] = [index_name]
-        if start is not None:
+        start_d = _need_date(start, "start")
+        end_d = _need_date(end, "end")
+        if start_d is not None:
             conds.append("valid_from >= ?")
-            params.append(_as_date(start))
-        if end is not None:
+            params.append(start_d)
+        if end_d is not None:
             conds.append("valid_from <= ?")
-            params.append(_as_date(end))
+            params.append(end_d)
         con = self._connect()
         try:
             return con.execute(
@@ -560,8 +562,13 @@ class PitStore:
             con.close()
 
     def resolve_ticker(self, symbol: str, as_of: str | date | None = None) -> Optional[str]:
-        """Resolve o entity_id de um símbolo na data (None se não mapeado/ambíguo)."""
-        d = _as_date(as_of or date.today())
+        """Resolve o entity_id de um símbolo na data (None se não mapeado).
+
+        Aliases sem vigência (valid_from/valid_to NULL, ex.: import de
+        submissions atuais) não têm resolução histórica confiável; nesse caso o
+        desempate é por `retrieved_at` mais recente e depois entity_id.
+        """
+        d = _need_date(as_of, "as_of") or date.today()
         con = self._connect()
         try:
             row = con.execute(
@@ -570,7 +577,8 @@ class PitStore:
                 WHERE UPPER(symbol) = UPPER(?)
                   AND (valid_from IS NULL OR valid_from <= ?)
                   AND (valid_to IS NULL OR valid_to > ?)
-                ORDER BY valid_from DESC NULLS LAST
+                ORDER BY CASE WHEN valid_from IS NULL THEN 1 ELSE 0 END,
+                         valid_from DESC, retrieved_at DESC NULLS LAST, entity_id
                 LIMIT 1
                 """,
                 [symbol, d, d],
@@ -588,6 +596,9 @@ class PitStore:
         Prioriza SEMPRE o vínculo exato alias.entity_id -> securities.entity_id
         (evita atribuir o CIK da empresa nova quando um ticker foi reutilizado);
         o fallback por símbolo só é usado se não houver security para a entidade.
+        Aliases sem vigência (NULL) são desempatados por `retrieved_at` mais
+        recente e entity_id (limitação de resolução histórica quando a fonte não
+        traz datas de vigência).
         """
         if isinstance(symbols, str):
             symbols = [symbols]
@@ -600,14 +611,15 @@ class PitStore:
             placeholders = ", ".join(["?"] * len(syms))
             aliases = con.execute(
                 f"""
-                SELECT UPPER(a.symbol) AS symbol, a.entity_id, a.valid_from, a.valid_to
+                SELECT UPPER(a.symbol) AS symbol, a.entity_id, a.valid_from, a.valid_to,
+                       a.retrieved_at
                 FROM ticker_aliases a
                 WHERE UPPER(a.symbol) IN ({placeholders})
                   AND (a.valid_from IS NULL OR a.valid_from <= ?)
                   AND (a.valid_to IS NULL OR a.valid_to > ?)
                 ORDER BY UPPER(a.symbol),
                          CASE WHEN a.valid_from IS NULL THEN 1 ELSE 0 END,
-                         a.valid_from DESC, a.entity_id
+                         a.valid_from DESC, a.retrieved_at DESC NULLS LAST, a.entity_id
                 """,
                 syms + [d, d],
             ).df()
@@ -618,13 +630,16 @@ class PitStore:
                 if sym in seen:
                     continue
                 seen.add(sym)
+                # Presença da entidade em securities (mesmo com cik nulo) impede
+                # o fallback por símbolo de pegar o CIK de outra empresa.
                 sec = con.execute(
                     """SELECT cik, name FROM securities
-                       WHERE entity_id = ? AND cik IS NOT NULL
-                       ORDER BY updated_at DESC NULLS LAST LIMIT 1""",
+                       WHERE entity_id = ?
+                       ORDER BY CASE WHEN cik IS NOT NULL THEN 0 ELSE 1 END,
+                                updated_at DESC NULLS LAST LIMIT 1""",
                     [rec.entity_id],
                 ).fetchone()
-                if not sec:
+                if sec is None:
                     sec = con.execute(
                         """SELECT cik, name FROM securities
                            WHERE UPPER(symbol) = ? AND cik IS NOT NULL
@@ -675,6 +690,8 @@ class PitStore:
                         end: str | date | None = None,
                         freq: str = "ME") -> pd.DataFrame:
         """Cobertura de preços por data de amostra (padrão: fim de mês)."""
+        start_arg = _need_date(start, "start")
+        end_arg = _need_date(end, "end")
         con = self._connect()
         try:
             bounds = con.execute(
@@ -686,8 +703,8 @@ class PitStore:
             con.close()
         if not bounds or bounds[0] is None:
             return pd.DataFrame(columns=["date", "universe_size", "priced_symbols", "price_coverage"])
-        start_d = _as_date(start) or _as_date(bounds[0])
-        end_d = _as_date(end) or _as_date(bounds[1])
+        start_d = start_arg or _as_date(bounds[0])
+        end_d = end_arg or _as_date(bounds[1])
         sample_dates = pd.date_range(start_d, end_d, freq=freq).date
         rows = []
         for sample in sample_dates:
