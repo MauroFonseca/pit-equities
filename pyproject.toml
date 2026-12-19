@@ -7,7 +7,7 @@ name = "pit-equities"
 version = "0.1.0"
 description = "Camada de dados point-in-time para ações dos EUA (universo histórico, preços e fundamentos as-filed da SEC)"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Mauro Fonseca", email = "mauro.sergio.fonseca@gmail.com" }]
 requires-python = ">=3.11"
 dependencies = [

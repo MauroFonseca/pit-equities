@@ -324,6 +324,25 @@ class PitStore:
         finally:
             con.close()
 
+    def universe_intervals(self, index_name: str, source: str | None = None) -> pd.DataFrame:
+        """Todos os intervalos [valid_from, valid_to) de um índice (para máscaras)."""
+        conds = ["index_name = ?"]
+        params: List[Any] = [index_name]
+        if source is not None:
+            conds.append("source = ?")
+            params.append(source)
+        con = self._connect()
+        try:
+            return con.execute(
+                f"""SELECT index_name, symbol, entity_id, valid_from, valid_to, source
+                    FROM universe_membership
+                    WHERE {' AND '.join(conds)}
+                    ORDER BY symbol, valid_from""",
+                params,
+            ).df()
+        finally:
+            con.close()
+
     def universe_changes(self, index_name: str, start: str | date | None = None,
                          end: str | date | None = None) -> pd.DataFrame:
         """Eventos de entrada/saída (início/fim de intervalo) no período."""
@@ -518,6 +537,52 @@ class PitStore:
         finally:
             con.close()
         return None
+
+    def resolve_symbols(self, symbols: Sequence[str],
+                        as_of: str | date | None = None) -> pd.DataFrame:
+        """Mapeia símbolos para (entity_id, cik) na data informada."""
+        d = _as_date(as_of or date.today())
+        syms = [str(s).upper().strip() for s in symbols]
+        if not syms:
+            return pd.DataFrame(columns=["symbol", "entity_id", "cik", "name"])
+        con = self._connect()
+        try:
+            placeholders = ", ".join(["?"] * len(syms))
+            rows = con.execute(
+                f"""
+                SELECT a.symbol, a.entity_id,
+                       s.cik, s.name
+                FROM ticker_aliases a
+                LEFT JOIN securities s
+                  ON s.entity_id = a.entity_id OR (s.symbol = a.symbol AND s.cik IS NOT NULL)
+                WHERE UPPER(a.symbol) IN ({placeholders})
+                  AND (a.valid_from IS NULL OR a.valid_from <= ?)
+                  AND (a.valid_to IS NULL OR a.valid_to > ?)
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY a.symbol, a.entity_id
+                    ORDER BY a.valid_from DESC NULLS LAST, s.updated_at DESC NULLS LAST
+                ) = 1
+                ORDER BY a.symbol
+                """,
+                syms + [d, d],
+            ).df()
+            return rows
+        finally:
+            con.close()
+
+    def fundamentals_for_symbols_as_of(self, as_of: str | date,
+                                       symbols: Sequence[str],
+                                       tags: Sequence[str] | None = None,
+                                       forms: Sequence[str] | None = None) -> pd.DataFrame:
+        """Atalho: resolve símbolos->CIKs (aliases) e consulta fundamentos as-of."""
+        mapping = self.resolve_symbols(symbols, as_of=as_of)
+        ciks = sorted(set(mapping["cik"].dropna().astype(str)))
+        if not ciks:
+            return pd.DataFrame()
+        df = self.fundamentals_as_of(as_of, cik=ciks, tags=tags, forms=forms)
+        sym_by_cik = mapping.dropna(subset=["cik"]).drop_duplicates("cik").set_index("cik")["symbol"].to_dict()
+        df.insert(0, "symbol", df["cik"].map(sym_by_cik))
+        return df
 
     def security_as_of(self, symbol: str, as_of: str | date | None = None) -> pd.DataFrame:
         d = _as_date(as_of or date.today())

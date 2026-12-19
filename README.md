@@ -57,9 +57,13 @@ pit-equities --data-dir data fetch-sec-fsds --quarter 2024q1
 # 4) Metadados/identidade/filings recentes por CIK (SEC submissions)
 pit-equities --data-dir data fetch-sec-submissions --cik 320193
 
+# 5) Mapa ticker atual -> CIK (company_tickers.json da SEC)
+pit-equities --data-dir data fetch-sec-company-tickers
+
 # 5) Consultas point-in-time
 pit-equities --data-dir data query --kind universe --index SP500 --as-of 2020-03-23
 pit-equities --data-dir data query --kind fundamentals --as-of 2024-06-28 --cik 320193 --tags Assets Revenues
+# também disponível: `--format fja-start-end` (CSV ticker,start_date,end_date)
 pit-equities --data-dir data query --kind prices --tickers AAPL MSFT --as-of 2024-06-28 --start 2023-01-01
 pit-equities --data-dir data quality
 pit-equities --data-dir data coverage --index SP500 --start 2020-01-31 --end 2024-12-31
@@ -75,6 +79,9 @@ store = PitStore("data")  # data/pit_equities.duckdb
 membros = store.universe_as_of("SP500", "2020-03-23")
 precos = store.prices_as_of(["AAPL", "MSFT"], start="2023-01-01", as_of="2024-06-28")
 fund = store.fundamentals_as_of("2024-06-28", cik="0000320193", tags=["Assets", "Revenues"])
+# atalho por símbolo via mapa SEC/aliases:
+mapa = store.resolve_symbols(["AAPL", "MSFT"], as_of="2024-06-28")
+fund_sym = store.fundamentals_for_symbols_as_of("2024-06-28", ["AAPL"], tags=["Assets"])
 filings = store.filings_as_of("2024-06-28", cik="0000320193", forms=["10-K", "10-Q"])
 ```
 
@@ -146,3 +153,9 @@ tests/                  # fixtures sintéticas, testes anti-lookahead
 
 Código sob **MIT**. Dados de terceiros não são distribuídos e permanecem sob os
 termos de suas fontes. Nada aqui é recomendação de investimento.
+
+## Integração já validada
+
+- `SistemaPares`: `statarb/data/pit.py` + `scripts/build_pit_store.py --coiltrade`.
+- `acoes-opcoes`: `src/incremental_value/pit_bridge.py` + `scripts/build_pit_store.py`.
+- Os projetos importam dados locais; este repositório continua só com código, testes e documentação.

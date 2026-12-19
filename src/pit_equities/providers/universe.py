@@ -121,3 +121,27 @@ def load_membership_json(path_or_data: Union[str, Path, Dict[str, Any]]) -> Dict
     if isinstance(path_or_data, dict):
         return path_or_data
     return json.loads(Path(path_or_data).read_text(encoding="utf-8"))
+
+
+def fja_start_end_intervals(csv_path: Union[str, Path]) -> pd.DataFrame:
+    """Converte `sp500_ticker_start_end.csv` (ticker,start_date,end_date) em intervalos.
+
+    `end_date` no arquivo é inclusivo (último dia como membro); no store o
+    intervalo é `[valid_from, valid_to)`, então valid_to = end_date + 1 dia.
+    """
+    df = pd.read_csv(csv_path, dtype=str)
+    cols = {c.lower(): c for c in df.columns}
+    tcol = cols.get("ticker") or cols.get("symbol")
+    scol = cols.get("start_date") or cols.get("start")
+    ecol = cols.get("end_date") or cols.get("end")
+    if not (tcol and scol):
+        raise ValueError("CSV start/end requer ticker/start_date/end_date")
+    start = pd.to_datetime(df[scol], errors="coerce")
+    end = pd.to_datetime(df[ecol], errors="coerce") if ecol else pd.Series(pd.NaT, index=df.index)
+    valid_to = end + pd.Timedelta(days=1)
+    out = pd.DataFrame({
+        "symbol": df[tcol].astype(str).str.upper().str.strip(),
+        "valid_from": start.dt.date,
+        "valid_to": valid_to.dt.date,
+    })
+    return out[out["valid_from"].notna()].sort_values(["symbol", "valid_from"]).reset_index(drop=True)

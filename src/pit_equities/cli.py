@@ -13,11 +13,12 @@ from typing import List, Optional
 import pandas as pd
 import requests
 
-from .providers import sec_fsds, sec_submissions
+from .providers import sec_company_tickers, sec_fsds, sec_submissions
 from .providers.prices import read_prices_file
 from .providers.universe import (
     coiltrade_intervals,
     fja_snapshots_intervals,
+    fja_start_end_intervals,
     index_constitution_intervals,
     load_membership_json,
 )
@@ -57,16 +58,14 @@ def cmd_import_universe(args) -> int:
         df = coiltrade_intervals(data, start_date=args.start_date,
                                  snapshot_date=args.snapshot_date)
         source = args.source or "coiltrade"
-    elif fmt == "fja":
+    elif fmt in ("fja", "fja-start-end"):
         text = _read_text(args.path)
-        from .providers.universe import _clean_fja_symbol
-        # lê de um arquivo temporário em memória para reaproveitar o parser
         tmp = Path(args.data_dir) / "_tmp_fja.csv"
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
-        df = fja_snapshots_intervals(tmp)
+        df = fja_start_end_intervals(tmp) if fmt == "fja-start-end" else fja_snapshots_intervals(tmp)
         tmp.unlink(missing_ok=True)
-        source = args.source or "fja05680"
+        source = args.source or ("fja05680" if fmt == "fja" else "fja05680_start_end")
     elif fmt == "index-constitution":
         raw = pd.read_csv(io.BytesIO(_read_bytes(args.path)))
         df = index_constitution_intervals(raw)
@@ -83,6 +82,15 @@ def cmd_import_prices(args) -> int:
     df = read_prices_file(args.path, wide=args.wide, source=args.source)
     n = store.import_prices(df, source=args.source or df["source"].iloc[0] if len(df) else "local")
     print(f"preços importados: {n} linhas")
+    return 0
+
+
+def cmd_fetch_company_tickers(args) -> int:
+    store = _store(args)
+    cache = Path(args.cache_dir) if args.cache_dir else Path(args.data_dir) / "sec_tickers"
+    path = sec_company_tickers.download_company_tickers(cache, user_agent=args.user_agent)
+    counts = sec_company_tickers.import_company_tickers_file(store, path)
+    print(f"company_tickers: {counts['securities']} tickers/CIKs importados")
     return 0
 
 
@@ -145,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     u = sub.add_parser("import-universe", help="Importa histórico de constituintes (intervalos)")
-    u.add_argument("--format", choices=["coiltrade", "fja", "index-constitution"], required=True)
+    u.add_argument("--format", choices=["coiltrade", "fja", "fja-start-end", "index-constitution"], required=True)
     u.add_argument("--path", required=True, help="CSV/JSON local ou URL")
     u.add_argument("--index", default="SP500")
     u.add_argument("--source", default=None)
@@ -158,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wide", action="store_true", help="CSV com datas no índice e tickers nas colunas")
     p.add_argument("--source", default=None)
     p.set_defaults(func=cmd_import_prices)
+
+    tc = sub.add_parser("fetch-sec-company-tickers", help="Baixa e importa company_tickers.json (ticker -> CIK)")
+    tc.add_argument("--cache-dir", default=None)
+    tc.add_argument("--user-agent", default=None)
+    tc.set_defaults(func=cmd_fetch_company_tickers)
 
     fs = sub.add_parser("fetch-sec-fsds", help="Baixa e importa ZIP trimestral da SEC FSDS")
     fs.add_argument("--quarter", nargs="+", required=True, help="ex.: 2024q1")

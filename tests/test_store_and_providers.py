@@ -216,3 +216,44 @@ def test_cli_quality_runs(tmp_path, capsys):
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     assert "price_rows" in data
+
+
+def test_fja_start_end_intervals_converts_inclusive_end(tmp_path):
+    csv = tmp_path / "start_end.csv"
+    csv.write_text(
+        "ticker,start_date,end_date\n"
+        "AAPL,2000-01-03,\n"
+        "OLD,2010-01-04,2015-06-30\n",
+        encoding="utf-8",
+    )
+    from pit_equities.providers.universe import fja_start_end_intervals
+    df = fja_start_end_intervals(csv)
+    old = df[df.symbol == "OLD"].iloc[0]
+    assert str(old["valid_from"]) == "2010-01-04"
+    assert str(old["valid_to"]) == "2015-07-01"  # end inclusivo -> exclusivo +1 dia
+    aapl = df[df.symbol == "AAPL"].iloc[0]
+    assert pd.isna(aapl["valid_to"])
+
+
+def test_company_tickers_links_symbol_to_cik_and_fundamentals(tmp_path):
+    from pit_equities.providers import sec_company_tickers
+    payload = {
+        "0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."},
+        "1": {"cik_str": 789019, "ticker": "MSFT", "title": "Microsoft Corp"},
+    }
+    parsed = sec_company_tickers.parse_company_tickers(payload)
+    assert len(parsed["securities"]) == 2
+    store = PitStore(tmp_path / "pit.duckdb")
+    zpath = _make_fsds_zip(tmp_path)
+    sec_fsds.import_fsds_zip(store, zpath, "2024q1")
+    # importa mapa atual ticker->CIK e resolve símbolo -> fundamentos as-of
+    from pit_equities.providers.sec_company_tickers import import_company_tickers_file
+    ct = tmp_path / "company_tickers.json"
+    ct.write_text(json.dumps(payload), encoding="utf-8")
+    import_company_tickers_file(store, ct)
+    map_df = store.resolve_symbols(["aapl"], as_of="2024-01-10")
+    assert map_df.iloc[0]["cik"] == "0000320193"
+    df = store.fundamentals_for_symbols_as_of("2024-01-10", ["AAPL"], tags=["Assets"])
+    assert not df.empty
+    assert df.iloc[0]["symbol"] == "AAPL"
+    assert df.iloc[0]["value"] == pytest.approx(352600000000.0)
