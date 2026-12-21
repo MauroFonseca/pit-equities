@@ -129,6 +129,10 @@ filings = store.filings_as_of("2024-06-28", cik="0000320193", forms=["10-K", "10
   Datasets comunitários têm licenças próprias (Wikipedia CC BY-SA etc.); ver
   `docs/SOURCES.md`.
 
+## Verificação de dados
+
+Rotina de verificação e frequência sugerida: ver `docs/VERIFICACAO.md`.
+
 ## Fontes e pesquisa
 
 `docs/SOURCES.md` reúne a pesquisa de fontes públicas (universo, preços de
